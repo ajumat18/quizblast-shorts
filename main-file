@@ -1,0 +1,639 @@
+import os
+import math
+import shutil
+import asyncio
+import pandas as pd
+import numpy as np
+import imageio.v2 as imageio
+from PIL import Image, ImageDraw, ImageFont
+from moviepy import VideoFileClip, AudioFileClip, CompositeAudioClip
+
+# ==============================
+# CONFIG
+# ==============================
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+CSV_PATH = os.path.join(BASE_DIR, "questions.csv")
+OUTPUT_DIR = os.path.join(BASE_DIR, "output")
+
+THUMB_DIR = os.path.join(OUTPUT_DIR, "shorts_thumbs")
+VIDEO_DIR = os.path.join(OUTPUT_DIR, "shorts")
+VOICE_AUDIO_DIR = os.path.join(OUTPUT_DIR, "shorts_audio")
+
+ASSETS_DIR = os.path.join(BASE_DIR, "assets")
+FONT_PATH = os.path.join(ASSETS_DIR, "fonts", "Lato-Bold.ttf")
+
+SFX_DIR = os.path.join(ASSETS_DIR, "audio")
+INTRO_SOUND = os.path.join(SFX_DIR, "intro.wav")
+TICK_SOUND = os.path.join(ASSETS_DIR, "tick.wav")
+REVEAL_SOUND = os.path.join(ASSETS_DIR, "sfx", "reveal-pop.mp3")
+BG_MUSIC = os.path.join(ASSETS_DIR, "music.mp3")
+LOGO_PATH = os.path.join(ASSETS_DIR, "logo.png")
+
+VOICE = "en-GB-RyanNeural"
+
+VW, VH = 1080, 1920
+FPS = 30
+
+MIN_QUESTION_TIME = 2
+COUNTDOWN_TIME = 5
+REVEAL_TIME = 2
+QUESTION_VOICE_BUFFER = 0.6
+
+CATEGORY_HEADERS = {
+    "riddle": ("RIDDLE", "TIME"),
+    "trick": ("TRICK", "QUESTION"),
+    "logic": ("LOGIC", "PUZZLE"),
+    "iq": ("IQ", "TEST"),
+    "brain": ("BRAIN", "TEASER"),
+    "quiz": ("QUICK", "QUIZ"),
+}
+
+WHITE = (255, 255, 255)
+YELLOW = (255, 230, 0)
+
+BLUE_BG = (25, 70, 160)
+HEADER_RED = (220, 20, 60)
+OPTION_PINK = (255, 0, 80)
+OPTION_GREY = (235, 235, 235)
+SHADOW_BLUE = (20, 40, 100)
+ANSWER_BLUE = (0, 70, 180)
+REVEAL_GREEN = (0, 255, 0)
+
+# Larger question area, but smaller readable font
+QUESTION_BOX = (70, 420, 1010, 900)
+QUESTION_START_FONT_SIZE = 90
+QUESTION_MIN_FONT_SIZE = 50
+
+# ==============================
+# OUTPUT MANAGEMENT
+# ==============================
+
+def clear_output_folders():
+    for folder in [THUMB_DIR, VIDEO_DIR, VOICE_AUDIO_DIR]:
+        if os.path.exists(folder):
+            shutil.rmtree(folder)
+        os.makedirs(folder, exist_ok=True)
+
+# ==============================
+# FONT HELPERS
+# ==============================
+
+def load_font(size):
+    try:
+        return ImageFont.truetype(FONT_PATH, size)
+    except Exception:
+        return ImageFont.load_default()
+
+def text_size(draw, text, font):
+    bbox = draw.textbbox((0, 0), str(text), font=font)
+    return bbox, bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+def wrap_text(draw, text, font, max_width):
+    words = str(text).split()
+    lines = []
+    current = ""
+
+    for word in words:
+        test = f"{current} {word}".strip()
+        _, width, _ = text_size(draw, test, font)
+
+        if width <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+
+    if current:
+        lines.append(current)
+
+    return lines
+
+def fit_multiline_text(draw, text, max_width, max_height, start_size, min_size):
+    size = start_size
+
+    while size >= min_size:
+        font = load_font(size)
+        lines = wrap_text(draw, text, font, max_width)
+
+        line_gap = int(size * 0.28)
+        heights = [text_size(draw, line, font)[2] for line in lines]
+        total_height = sum(heights) + max(0, len(lines) - 1) * line_gap
+        widest_line = max([text_size(draw, line, font)[1] for line in lines], default=0)
+
+        if widest_line <= max_width and total_height <= max_height:
+            return font, lines, line_gap, total_height
+
+        size -= 4
+
+    font = load_font(min_size)
+    lines = wrap_text(draw, text, font, max_width)
+    line_gap = int(min_size * 0.28)
+    heights = [text_size(draw, line, font)[2] for line in lines]
+    total_height = sum(heights) + max(0, len(lines) - 1) * line_gap
+
+    return font, lines, line_gap, total_height
+
+# ==============================
+# AUDIO / TTS
+# ==============================
+
+def get_correct_answer_value(correct, a, b, c):
+    correct = str(correct).strip().upper()
+
+    if correct == "A":
+        return a
+    if correct == "B":
+        return b
+    if correct == "C":
+        return c
+
+    return correct
+
+async def generate_voice(text, output_path):
+    import edge_tts
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    communicate = edge_tts.Communicate(text, VOICE)
+    await communicate.save(output_path)
+
+def get_question_voice_text(category, q):
+    category = str(category).strip().lower()
+
+    if category == "riddle":
+        return f"Riddle time. {q}"
+    if category == "trick":
+        return f"Trick question. Listen carefully. {q}"
+    if category == "logic":
+        return f"Logic puzzle. {q}"
+    if category == "iq":
+        return f"I Q test. {q}"
+    if category == "brain":
+        return f"Brain teaser. {q}"
+
+    return f"Quick quiz. {q}"
+
+def create_tts_audio(category, q, correct, a, b, c, idx):
+    os.makedirs(VOICE_AUDIO_DIR, exist_ok=True)
+
+    question_audio = os.path.join(VOICE_AUDIO_DIR, f"question_{idx:03d}.mp3")
+    answer_audio = os.path.join(VOICE_AUDIO_DIR, f"answer_{idx:03d}.mp3")
+
+    answer_value = get_correct_answer_value(correct, a, b, c)
+
+    question_text = get_question_voice_text(category, q)
+    answer_text = f"The answer is {answer_value}"
+
+    asyncio.run(generate_voice(question_text, question_audio))
+    asyncio.run(generate_voice(answer_text, answer_audio))
+
+    return question_audio, answer_audio
+
+def get_audio_duration(audio_path):
+    if not os.path.exists(audio_path):
+        return 0
+
+    clip = AudioFileClip(audio_path)
+    duration = clip.duration
+    clip.close()
+
+    return duration
+
+def loop_audio_to_duration(audio_clip, duration):
+    if duration <= 0:
+        return audio_clip
+
+    if audio_clip.duration >= duration:
+        return audio_clip.subclipped(0, duration)
+
+    loops = int(duration // audio_clip.duration) + 1
+    layers = [audio_clip.with_start(i * audio_clip.duration) for i in range(loops)]
+
+    return CompositeAudioClip(layers).subclipped(0, duration)
+
+def add_all_audio_to_video(video_path, question_audio, answer_audio, question_hold_time):
+    clip = VideoFileClip(video_path)
+    audio_layers = []
+
+    if os.path.exists(BG_MUSIC):
+        music = AudioFileClip(BG_MUSIC).with_volume_scaled(0.18)
+        music = loop_audio_to_duration(music, clip.duration)
+        audio_layers.append(music.with_start(0))
+
+    if os.path.exists(INTRO_SOUND):
+        intro = AudioFileClip(INTRO_SOUND).with_volume_scaled(0.7)
+        audio_layers.append(intro.with_start(0))
+
+    if os.path.exists(TICK_SOUND):
+        tick_duration = min(COUNTDOWN_TIME, clip.duration - question_hold_time)
+
+        if tick_duration > 0:
+            tick = AudioFileClip(TICK_SOUND).with_volume_scaled(0.45)
+            tick = loop_audio_to_duration(tick, tick_duration)
+            audio_layers.append(tick.with_start(question_hold_time))
+
+    reveal_start = question_hold_time + COUNTDOWN_TIME
+
+    if os.path.exists(REVEAL_SOUND):
+        reveal = AudioFileClip(REVEAL_SOUND).with_volume_scaled(0.8)
+        audio_layers.append(reveal.with_start(reveal_start))
+
+    if os.path.exists(question_audio):
+        q_voice = AudioFileClip(question_audio).with_volume_scaled(1.0)
+        audio_layers.append(q_voice.with_start(0))
+
+    if os.path.exists(answer_audio):
+        a_voice = AudioFileClip(answer_audio).with_volume_scaled(1.0)
+        audio_layers.append(a_voice.with_start(reveal_start))
+
+    if not audio_layers:
+        clip.close()
+        return video_path
+
+    final_audio = CompositeAudioClip(audio_layers)
+    final = clip.with_audio(final_audio)
+
+    temp_path = video_path.replace(".mp4", "_audio.mp4")
+
+    final.write_videofile(
+        temp_path,
+        fps=FPS,
+        codec="libx264",
+        audio_codec="aac",
+        logger=None
+    )
+
+    clip.close()
+    final.close()
+
+    os.replace(temp_path, video_path)
+
+    return video_path
+
+# ==============================
+# DRAWING HELPERS
+# ==============================
+
+def draw_header(draw, category="quiz"):
+    draw.rectangle((0, 0, 1080, 360), fill=HEADER_RED)
+
+    category_key = str(category).strip().lower()
+
+    text1, text2 = CATEGORY_HEADERS.get(
+        category_key,
+        ("QUICK", "QUIZ")
+    )
+
+    font1 = load_font(160)
+    font2 = load_font(140)
+
+    _, w1, _ = text_size(draw, text1, font1)
+    _, w2, _ = text_size(draw, text2, font2)
+
+    draw.text(((1080 - w1) // 2, 5), text1, font=font1, fill=WHITE)
+    draw.text(((1080 - w2) // 2, 180), text2, font=font2, fill=YELLOW)
+
+def draw_question(draw, q):
+    x1, y1, x2, y2 = QUESTION_BOX
+
+    max_width = x2 - x1
+    max_height = y2 - y1
+
+    font, lines, line_gap, total_height = fit_multiline_text(
+        draw,
+        q,
+        max_width=max_width,
+        max_height=max_height,
+        start_size=QUESTION_START_FONT_SIZE,
+        min_size=QUESTION_MIN_FONT_SIZE
+    )
+
+    y = y1 + (max_height - total_height) // 2
+
+    for line in lines:
+        bbox, line_w, line_h = text_size(draw, line, font)
+        x = (1080 - line_w) // 2 - bbox[0]
+
+        draw.text(
+            (x, y - bbox[1]),
+            line,
+            font=font,
+            fill=WHITE
+        )
+
+        y += line_h + line_gap
+
+def draw_option_pill(draw, y, label, value, box_w=800, box_h=160):
+    x = (1080 - box_w) // 2
+
+    badge_r = box_h // 2
+    cx = x + 18
+    cy = y + box_h // 2
+
+    draw.rounded_rectangle(
+        (x + 6, y + 8, x + box_w + 6, y + box_h + 8),
+        radius=30,
+        fill=SHADOW_BLUE
+    )
+
+    draw.rounded_rectangle(
+        (x, y, x + box_w, y + box_h),
+        radius=30,
+        fill=(235, 235, 235)
+    )
+
+    draw.ellipse(
+        (cx - badge_r - 10, cy - badge_r - 10, cx + badge_r + 10, cy + badge_r + 10),
+        fill=WHITE
+    )
+
+    draw.ellipse(
+        (cx - badge_r, cy - badge_r, cx + badge_r, cy + badge_r),
+        fill=OPTION_PINK
+    )
+
+    label_font = load_font(100)
+    bbox, lw, lh = text_size(draw, label, label_font)
+
+    draw.text(
+        (cx - lw // 2 - bbox[0], cy - lh // 2 - bbox[1] - 8),
+        label,
+        font=label_font,
+        fill=WHITE
+    )
+
+    value_font = load_font(100)
+    value = str(value)
+
+    bbox, tw, th = text_size(draw, value, value_font)
+
+    usable_x1 = x + 110
+    usable_x2 = x + box_w - 40
+    usable_width = usable_x2 - usable_x1
+
+    text_x = usable_x1 + (usable_width - tw) // 2 - bbox[0]
+    text_y = y + (box_h - th) // 2 - bbox[1] - 8
+
+    draw.text(
+        (text_x, text_y),
+        value,
+        font=value_font,
+        fill=ANSWER_BLUE
+    )
+
+def draw_options(draw, a, b, c, start_y=930, gap=245):
+    draw_option_pill(draw, start_y, "A", a)
+    draw_option_pill(draw, start_y + gap, "B", b)
+    draw_option_pill(draw, start_y + gap * 2, "C", c)
+
+def draw_ring(draw, center, radius, progress):
+    progress = max(0, min(1, progress))
+
+    start = -90
+    end = start + int(360 * progress)
+
+    draw.ellipse(
+        (
+            center[0] - radius,
+            center[1] - radius,
+            center[0] + radius,
+            center[1] + radius
+        ),
+        outline=(80, 80, 80),
+        width=15
+    )
+
+    draw.arc(
+        (
+            center[0] - radius,
+            center[1] - radius,
+            center[0] + radius,
+            center[1] + radius
+        ),
+        start=start,
+        end=end,
+        fill=YELLOW,
+        width=15
+    )
+
+def draw_broken_thumbnail_ring(draw, center=(540, 1750), radius=120, number="5"):
+    segments = 24
+    gap = 6
+
+    for i in range(segments):
+        start_angle = (360 / segments) * i
+        end_angle = start_angle + (360 / segments) - gap
+
+        draw.arc(
+            (
+                center[0] - radius,
+                center[1] - radius,
+                center[0] + radius,
+                center[1] + radius
+            ),
+            start=start_angle,
+            end=end_angle,
+            fill=YELLOW,
+            width=10
+        )
+
+    font = load_font(140)
+    bbox, tw, th = text_size(draw, number, font)
+
+    draw.text(
+        (
+            center[0] - tw // 2 - bbox[0],
+            center[1] - th // 2 - bbox[1] + 4
+        ),
+        number,
+        font=font,
+        fill=WHITE
+    )
+
+def draw_countdown(draw, time_left):
+    ring_x = 540
+    ring_y = 1750
+    radius = 120
+
+    progress = time_left / COUNTDOWN_TIME
+    draw_ring(draw, (ring_x, ring_y), radius, progress)
+
+    font = load_font(100)
+    txt = str(max(1, math.ceil(time_left)))
+
+    bbox, tw, th = text_size(draw, txt, font)
+
+    draw.text(
+        (
+            ring_x - tw // 2 - bbox[0],
+            ring_y - th // 2 - bbox[1]
+        ),
+        txt,
+        font=font,
+        fill=WHITE
+    )
+
+def draw_reveal(draw, correct, a, b, c):
+    answer_value = get_correct_answer_value(correct, a, b, c)
+
+    font = load_font(100)
+    reveal_text = f"Answer: {answer_value}"
+
+    bbox, rw, _ = text_size(draw, reveal_text, font)
+
+    draw.text(
+        ((1080 - rw) // 2 - bbox[0], 1620),
+        reveal_text,
+        font=font,
+        fill=REVEAL_GREEN
+    )
+
+def draw_logo(img):
+    if not os.path.exists(LOGO_PATH):
+        return
+
+    try:
+        logo = Image.open(LOGO_PATH).convert("RGBA")
+
+        logo_width = 170
+        ratio = logo_width / logo.width
+        logo_height = int(logo.height * ratio)
+
+        logo = logo.resize((logo_width, logo_height))
+
+        padding_right = 35
+        padding_bottom = 35
+
+        x = VW - logo_width - padding_right
+        y = VH - logo_height - padding_bottom
+
+        img.paste(logo, (x, y), logo)
+
+    except Exception as e:
+        print("Logo error:", e)
+
+# ==============================
+# FRAME + THUMBNAIL
+# ==============================
+
+def create_frame(category, q, a, b, c, time_left=None, reveal=False, correct=None):
+    img = Image.new("RGB", (VW, VH), BLUE_BG)
+    draw = ImageDraw.Draw(img)
+
+    draw_header(draw, category)
+    draw_question(draw, q)
+    draw_options(draw, a, b, c, start_y=930, gap=245)
+
+    if time_left is not None:
+        draw_countdown(draw, time_left)
+
+    if reveal:
+        draw_reveal(draw, correct, a, b, c)
+
+    draw_logo(img)
+    return img
+
+def create_thumbnail(category, q, a, b, c, idx):
+    img = Image.new("RGB", (VW, VH), BLUE_BG)
+    draw = ImageDraw.Draw(img)
+
+    draw_header(draw, category)
+    draw_question(draw, q)
+    draw_options(draw, a, b, c, start_y=900, gap=245)
+    draw_broken_thumbnail_ring(draw, center=(540, 1750), radius=120, number="5")
+    draw_logo(img)
+
+    path = os.path.join(THUMB_DIR, f"shorts_thumb_{idx:03d}.jpg")
+    img.save(path, quality=95)
+    return path
+
+# ==============================
+# VIDEO
+# ==============================
+
+def create_short(category, q, a, b, c, correct, idx):
+    path = os.path.join(VIDEO_DIR, f"short_{idx:03d}.mp4")
+
+    question_audio, answer_audio = create_tts_audio(
+        category,
+        q,
+        correct,
+        a,
+        b,
+        c,
+        idx
+    )
+
+    question_voice_duration = get_audio_duration(question_audio)
+    question_hold_time = max(
+        MIN_QUESTION_TIME,
+        question_voice_duration + QUESTION_VOICE_BUFFER
+    )
+
+    writer = imageio.get_writer(path, fps=FPS, macro_block_size=None)
+
+    try:
+        for _ in range(int(FPS * question_hold_time)):
+            img = create_frame(category, q, a, b, c)
+            writer.append_data(np.array(img))
+
+        for f in range(int(FPS * COUNTDOWN_TIME)):
+            t = f / FPS
+            remaining = COUNTDOWN_TIME - t
+            img = create_frame(category, q, a, b, c, time_left=remaining)
+            writer.append_data(np.array(img))
+
+        for _ in range(int(FPS * REVEAL_TIME)):
+            img = create_frame(category, q, a, b, c, reveal=True, correct=correct)
+            writer.append_data(np.array(img))
+
+    finally:
+        writer.close()
+
+    add_all_audio_to_video(
+        path,
+        question_audio,
+        answer_audio,
+        question_hold_time
+    )
+
+# ==============================
+# MAIN
+# ==============================
+
+def progress_bar(current, total, bar_length=30):
+    percent = current / total
+    filled = int(bar_length * percent)
+    bar = "█" * filled + "-" * (bar_length - filled)
+    return f"[{bar}] {percent * 100:.1f}%"
+
+def run():
+    print("Clearing old outputs...")
+    clear_output_folders()
+
+    df = pd.read_csv(CSV_PATH)
+    total = len(df)
+
+    print("Generating Shorts...\n")
+
+    for i, row in df.iterrows():
+        category = str(row.get("category", "quiz")).strip().lower()
+        q = str(row["prompt"]).strip()
+        a = str(row["option1"])
+        b = str(row["option2"])
+        c = str(row["option3"])
+        correct = str(row["correct"])
+
+        create_thumbnail(category, q, a, b, c, i + 1)
+        create_short(category, q, a, b, c, correct, i + 1)
+
+        bar = progress_bar(i + 1, total)
+        print(f"\r{bar} ({i + 1}/{total})", end="")
+
+    print("\n\nDONE — All content generated")
+
+if __name__ == "__main__":
+    run()
